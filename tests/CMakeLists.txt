@@ -18,7 +18,7 @@ else()
     FetchContent_MakeAvailable(googletest)
 endif()
 
-set(SLICK_LOGGER_MIN_VERSION 2.2.1)
+set(SLICK_LOGGER_MIN_VERSION 2.4.1)
 
 find_package(slick-logger ${SLICK_LOGGER_MIN_VERSION} CONFIG QUIET)
 if (NOT slick-logger_FOUND)
@@ -36,9 +36,14 @@ endif()
 
 include(GoogleTest)
 
-add_executable(coinbase_advance_tests rest_api_tests.cpp websocket_tests.cpp rest_awaitable_tests.cpp timestamp_parsing_tests.cpp query_params_tests.cpp product_cache_tests.cpp)
-target_include_directories(coinbase_advance_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(coinbase_advance_tests PRIVATE coinbase-advanced-cpp slick::net slick::logger GTest::gtest_main)
+add_executable(coinbase_advance_tests rest_api_tests.cpp websocket_tests.cpp rest_awaitable_tests.cpp timestamp_parsing_tests.cpp query_params_tests.cpp product_cache_tests.cpp rest_session_tests.cpp)
+# src/ for the transport-level tests of the internal session pool
+target_include_directories(coinbase_advance_tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+# OpenSSL for the loopback HTTPS server's test certificate
+target_link_libraries(coinbase_advance_tests PRIVATE coinbase-advanced-cpp slick::net slick::logger OpenSSL::SSL OpenSSL::Crypto GTest::gtest_main)
+if(MSVC)
+    target_compile_options(coinbase_advance_tests PRIVATE /bigobj)
+endif()
 
 # Discover tests with increased timeout
 gtest_discover_tests(coinbase_advance_tests DISCOVERY_TIMEOUT 30)
@@ -47,3 +52,14 @@ gtest_discover_tests(coinbase_advance_tests DISCOVERY_TIMEOUT 30)
 set_target_properties(coinbase_advance_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
 )
+
+# Process-level: exits with a request in flight after another HttpSession started slick-net first
+add_executable(transport_exit_order_test transport_exit_order_test.cpp)
+target_include_directories(transport_exit_order_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(transport_exit_order_test PRIVATE coinbase-advanced-cpp slick::net OpenSSL::SSL OpenSSL::Crypto)
+if(MSVC)
+    target_compile_options(transport_exit_order_test PRIVATE /bigobj)
+endif()
+set_target_properties(transport_exit_order_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+add_test(NAME RestSession.ExitWithRequestInFlight COMMAND transport_exit_order_test)
+set_tests_properties(RestSession.ExitWithRequestInFlight PROPERTIES TIMEOUT 30)

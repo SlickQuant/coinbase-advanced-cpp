@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 set(CMAKE_CXX_STANDARD 20)
 
 project(coinbase-advanced-cpp
-    VERSION 2.1.1
+    VERSION 2.2.0
     LANGUAGES CXX)
 
 option(BUILD_COINBASE_ADVANCED_TESTS "Build coinbase advanced tests" ${PROJECT_IS_TOP_LEVEL})
@@ -24,16 +24,17 @@ find_package(jwt-cpp CONFIG REQUIRED)
 # Minimum dependency versions. Each is used by find_package(), the FetchContent tag (upstream tags
 # are v-prefixed) and - through cmake/coinbase-advanced-cppConfig.cmake.in - the installed package's
 # find_dependency(), so the three cannot drift apart.
-set(SLICK_QUEUE_MIN_VERSION 2.3.0)
-set(SLICK_NET_MIN_VERSION 4.1.1)
+set(SLICK_QUEUE_MIN_VERSION 2.5.0)
+set(SLICK_NET_MIN_VERSION 4.3.1)
 
 if (BUILD_COINBASE_ADVANCED_TESTS)
     # slick-logger in tests can require a higher version of slick-queue than slick-net, so we fetch it if not found
     # It has to be declared before slick-net below: slick-net pulls stream-buffer-multiplexer,
     # which declares and populates slick-queue at its own pin, and FetchContent keeps only the
     # FIRST declaration of a name - so declaring it later (in tests/CMakeLists.txt, say) is
-    # silently ignored and slick-logger fails to compile against an older queue. slick-net v4.1.0
-    # and slick-logger v2.2.1 both pin slick-queue v2.3.0, so today this only keeps the three in step.
+    # silently ignored and slick-logger fails to compile against an older queue. slick-net v4.3.1
+    # (through stream-buffer-multiplexer v2.2.1) and slick-logger v2.4.1 both pin slick-queue v2.5.0,
+    # so today this only keeps the three in step.
     find_package(slick-queue ${SLICK_QUEUE_MIN_VERSION} CONFIG QUIET)
     if (NOT slick-queue_FOUND)
         message(STATUS "fetching slick-queue...")
@@ -68,6 +69,7 @@ add_library(coinbase-advanced-cpp STATIC
     src/auth.cpp
     src/rest.cpp
     src/rest_awaitable.cpp
+    src/session_pool.cpp
     src/websocket.cpp
     src/utils.cpp
     src/logging.cpp

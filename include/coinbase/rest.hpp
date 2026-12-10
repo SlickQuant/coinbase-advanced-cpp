@@ -6,11 +6,13 @@
 
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <nlohmann/json.hpp>
+#include <coinbase/connection.hpp>
 #include <coinbase/product.hpp>
 #include <coinbase/account.hpp>
 #include <coinbase/order.hpp>
@@ -37,6 +39,13 @@ public:
 
     void set_base_url(std::string_view url);
     std::string_view base_url() const noexcept { return base_url_; }
+
+    // Keep-alive pool, idle refresh and request timeout. Replaces the connection pool, closing its
+    // idle connections; a request already in flight finishes on the old one. Throws
+    // std::invalid_argument on a zero request_timeout_ms, leaving the client as it was. Not
+    // thread-safe, like set_base_url(): call it while no other thread is making a request.
+    void set_connection_policy(const connection_policy &policy);
+    const connection_policy& connections() const noexcept { return connection_; }
 
     std::vector<Account> list_accounts(const AccountQueryParams &params = {}) const;
     Account get_account(std::string_view account_uuid) const;
@@ -155,6 +164,9 @@ public:
 private:
     std::string base_url_;
     std::string domain_;
+    connection_policy connection_;
+    // Shared by copies of the client; thread-safe.
+    std::shared_ptr<detail::session_pool> pool_;
 };
 
 }   // end namespace coinbase

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-09
+
+REST requests reuse keep-alive connections through slick-net's `HttpSession`, instead of a new TCP and TLS handshake per request.
+
+### Added
+- Keep-alive connections for every REST call on both clients. Each client pools up to 8 connections, claimed lock-free. When all are busy a request goes out on a one-off connection instead of queueing. A connection idle for 60 s is replaced before reuse. `set_connection_policy(connection_policy)` sets the pool size (0 opens a connection per request), the idle refresh and the request timeout, and `connections()` returns it. Copies of a client share its pool. The product warm-up runs on the client's own connection, and the static `initialize_products()` sends its three requests over one connection.
+
+### Changed
+- `slick-net` v4.3.1 is now required (was v4.1.1), in the build and in the installed package config. 4.3.0 crashes on every `HttpSession` request when GCC builds it. slick-net 4.3 raises its floors to `slick-stream-buffer-multiplexer` v2.2.1, `slick-queue` v2.5.0 and `slick-stream-buffer` v2.1.1
+- The `slick-queue` a source build declares ahead of `slick-net` is v2.5.0 (was v2.3.0), and tests build against `slick-logger` v2.4.1 (was v2.2.1), so all three pin the same queue
+- The request timeout, 30 s by default, now covers the whole call, a GET's resend included. Before, each step (resolve, connect, handshake, write, read) had its own 30 s. Deadlines and response hand-off run on a thread of the library's own, so an awaitable's deadline holds while the caller's event loop is busy, and a blocking call made on slick-net's callback thread still gets its response
+- A GET that gets no response, most likely on a connection the server closed, is resent once, at once, if its timeout has time left. POST, PUT and DELETE are never resent, since an order may have reached Coinbase
+- A request that gets no response logs why (timeout, closed connection), and `create_order` puts that reason in `error_response.message`
+- Responses up to 16 MiB are accepted (was Beast's 8 MB default)
+- A base URL the transport cannot use (unsupported scheme, a query or fragment, no host) is logged once when the client is built. Its requests fail as before, without throwing
+
 ## [2.1.1] - 2026-10-17
 
 Tracks the slick-net v4.1.1 release.

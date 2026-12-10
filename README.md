@@ -32,6 +32,7 @@ include/coinbase/
 ├── auth.hpp             # Authentication utilities
 ├── candle.hpp           # Candlestick data
 ├── common.hpp           # Common types and enums
+├── connection.hpp       # REST keep-alive connection policy
 ├── convert.hpp          # Currency conversion (Convert) data models
 ├── fill.hpp             # Fill data
 ├── futures.hpp          # Futures (CFM) data models
@@ -62,7 +63,7 @@ include/coinbase/
 - OpenSSL
 - nlohmann/json (JSON library)
 - jwt-cpp (JSON Web Token library)
-- slick-net 4.1.1+ (networking library - fetched via CMake when no installed package is found)
+- slick-net 4.3.1+ (networking library - fetched via CMake when no installed package is found)
 - vcpkg (optional, dependency management)
 
 ### Building
@@ -79,7 +80,7 @@ The library is built as a static library for optimal compilation performance in 
 
 ### Using vcpkg (optional)
 
-This repo has no `vcpkg.json` manifest, so vcpkg does not install anything on its own. Install the dependencies yourself and point CMake at the vcpkg toolchain file, which lets `find_package()` resolve them. An installed `slick-net` port is used when it is 4.1.1 or newer; if it is older or missing, CMake falls back to FetchContent.
+This repo has no `vcpkg.json` manifest, so vcpkg does not install anything on its own. Install the dependencies yourself and point CMake at the vcpkg toolchain file, which lets `find_package()` resolve them. An installed `slick-net` port is used when it is 4.3.1 or newer; if it is older or missing, CMake falls back to FetchContent.
 
 ```bash
 vcpkg install nlohmann-json openssl jwt-cpp slick-net
@@ -165,6 +166,32 @@ client before entering the event loop rather than from inside a coroutine.
 
 The two fee-rate helpers, `get_taker_fee_rate()` and `get_maker_fee_rate()`, are available on the
 synchronous client only.
+
+#### Connection reuse
+
+Both clients send every request over keep-alive connections (slick-net's `HttpSession`), so only
+the first request pays for the TCP and TLS handshake. Each client keeps a pool of connections and
+takes an idle one without locking. When all are busy, the request goes out on a one-off connection
+instead of waiting. Copies of a client share its pool.
+
+```cpp
+coinbase::CoinbaseRestClient client;
+client.set_connection_policy({
+    .keep_alive_connections = 8,    // 0 opens a new connection per request
+    .idle_refresh_ms = 60'000,      // replace a connection idle this long before reusing it
+    .request_timeout_ms = 30'000,   // the whole call: connect, TLS, send, response
+});
+```
+
+The values above are the defaults. A connection idle past `idle_refresh_ms` is replaced before it
+carries another request, so an order doesn't go out on a connection the server already closed. If
+a GET still gets no response, it is resent once, right away, within the same timeout. A POST, PUT
+or DELETE never is, since an order may have reached Coinbase. The call then fails as any other
+does: logged, with its usual fallback result.
+
+`set_connection_policy()` throws `std::invalid_argument` on a zero timeout and is not thread-safe,
+so call it before other threads use the client. A request already in flight finishes on the old
+pool, and an awaitable keeps the pool it was made with even after its client is gone.
 
 #### Product cache
 

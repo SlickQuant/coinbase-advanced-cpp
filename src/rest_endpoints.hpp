@@ -508,7 +508,7 @@ inline CreateOrderResponse parse_create_order(const Http::Response &res, std::st
         return j;
     }
     rsp.error_response.message = std::format("Failed to create order. client_order_id: {} error: {}",
-                                             client_order_id, res.result_text);
+                                             client_order_id, error_text(res));
     LOG_ERROR(rsp.error_response.message.c_str());
     rsp.success = false;
     return rsp;
@@ -523,12 +523,12 @@ inline CreateOrderResponse create_order_failure(std::string_view client_order_id
     return rsp;
 }
 
-inline CreateOrderResponse run(create_order_request order) {
+inline CreateOrderResponse run(const pool_ptr &pool, create_order_request order) {
     if (order.req.url.empty()) {
         return std::move(order.rejected);
     }
     try {
-        auto res = send(order.req);
+        auto res = session_pool::send(pool, order.req);
         return parse_create_order(res, order.client_order_id);
     }
     catch (const std::exception &e) {
@@ -536,12 +536,12 @@ inline CreateOrderResponse run(create_order_request order) {
     }
 }
 
-inline boost::asio::awaitable<CreateOrderResponse> run_async(create_order_request order) {
+inline boost::asio::awaitable<CreateOrderResponse> run_async(pool_ptr pool, create_order_request order) {
     if (order.req.url.empty()) {
         co_return std::move(order.rejected);
     }
     try {
-        auto res = co_await send_async(order.req);
+        auto res = co_await session_pool::co_send(pool, order.req);
         co_return parse_create_order(res, order.client_order_id);
     }
     catch (const std::exception &e) {
@@ -620,7 +620,7 @@ inline ModifyOrderResponse parse_modify_order(const Http::Response &res, std::st
         LOG_TRACE(j.dump().c_str());
         return j;
     }
-    LOG_ERROR("modify_order failed. order_id: {}, error: {}", order_id, res.reason);
+    LOG_ERROR("modify_order failed. order_id: {}, error: {}", order_id, error_text(res));
     rsp.success = false;
     return rsp;
 }
@@ -631,10 +631,10 @@ inline ModifyOrderResponse modify_order_failure() {
     return rsp;
 }
 
-inline ModifyOrderResponse run(modify_order_request op) {
+inline ModifyOrderResponse run(const pool_ptr &pool, modify_order_request op) {
     if (!op.req.url.empty()) {
         try {
-            auto res = send(op.req);
+            auto res = session_pool::send(pool, op.req);
             return parse_modify_order(res, op.order_id);
         }
         catch (const std::exception &e) {
@@ -644,10 +644,10 @@ inline ModifyOrderResponse run(modify_order_request op) {
     return modify_order_failure();
 }
 
-inline boost::asio::awaitable<ModifyOrderResponse> run_async(modify_order_request op) {
+inline boost::asio::awaitable<ModifyOrderResponse> run_async(pool_ptr pool, modify_order_request op) {
     if (!op.req.url.empty()) {
         try {
-            auto res = co_await send_async(op.req);
+            auto res = co_await session_pool::co_send(pool, op.req);
             co_return parse_modify_order(res, op.order_id);
         }
         catch (const std::exception &e) {
@@ -692,7 +692,7 @@ std::vector<CancelOrderResponse> parse_cancel_orders(const Http::Response &res, 
         LOG_TRACE(j.dump().c_str());
         return j["results"].get<std::vector<CancelOrderResponse>>();
     }
-    LOG_ERROR("cancel_orders failed. error: {}", res.result_text);
+    LOG_ERROR("cancel_orders failed. error: {}", error_text(res));
     return cancel_orders_failure(order_ids);
 }
 
@@ -716,10 +716,10 @@ inline cancel_orders_request make_cancel_orders(std::string_view base_url, std::
     return out;
 }
 
-inline std::vector<CancelOrderResponse> run(cancel_orders_request op) {
+inline std::vector<CancelOrderResponse> run(const pool_ptr &pool, cancel_orders_request op) {
     if (!op.req.url.empty()) {
         try {
-            auto res = send(op.req);
+            auto res = session_pool::send(pool, op.req);
             return parse_cancel_orders(res, op.order_ids);
         }
         catch (const std::exception &e) {
@@ -729,10 +729,10 @@ inline std::vector<CancelOrderResponse> run(cancel_orders_request op) {
     return cancel_orders_failure(op.order_ids);
 }
 
-inline boost::asio::awaitable<std::vector<CancelOrderResponse>> run_async(cancel_orders_request op) {
+inline boost::asio::awaitable<std::vector<CancelOrderResponse>> run_async(pool_ptr pool, cancel_orders_request op) {
     if (!op.req.url.empty()) {
         try {
-            auto res = co_await send_async(op.req);
+            auto res = co_await session_pool::co_send(pool, op.req);
             co_return parse_cancel_orders(res, op.order_ids);
         }
         catch (const std::exception &e) {

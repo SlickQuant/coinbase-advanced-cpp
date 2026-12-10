@@ -8,56 +8,35 @@
 // coroutine-based CoinbaseAwaitableRestClient.
 //
 // Every endpoint is split into halves that perform no I/O: a request builder (url, JWT uri, body)
-// and a response parser. The only thing each client adds is the transport - Http::get()/post() for
-// the blocking client, a co_await-ed Http::async_get()/async_post() for the awaitable one - so a
-// URL, a signature, a request body or a parse is never written twice, and the awaitable client
-// never has to reach for a blocking call to reuse the synchronous one.
+// and a response parser. The only thing each client adds is the transport - session_pool::send()
+// for the blocking client, a co_await-ed session_pool::co_send() for the awaitable one, both on the
+// client's keep-alive sessions - so a URL, a signature, a request body or a parse is never written
+// twice, and the awaitable client never has to reach for a blocking call to reuse the synchronous one.
 
 #include <coinbase/auth.hpp>
 #include <coinbase/rest.hpp>
 #include <coinbase/utils.hpp>
 #include <nlohmann/json.hpp>
-#include <slick/net/http.hpp>
 #include <slick/net/logging.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "session_pool.hpp"
 
 using json = nlohmann::json;
 
 namespace coinbase::detail {
 
-using Http = slick::net::Http;
-using http_headers = std::vector<std::pair<std::string, std::string>>;
-
-enum class http_method { get, post, put, del };
-
-constexpr std::string_view method_name(http_method method) noexcept {
-    switch (method) {
-        case http_method::post: return "POST";
-        case http_method::put:  return "PUT";
-        case http_method::del:  return "DELETE";
-        case http_method::get:  break;
-    }
-    return "GET";
-}
-
-// A request ready to go on the wire. An empty url marks one the builder refused to make (bad
-// arguments); the drivers below turn that into the fallback result without touching the network.
-struct request {
-    http_method method = http_method::get;
-    std::string url;
-    std::string body;
-    http_headers headers;
-};
+using pool_ptr = std::shared_ptr<session_pool>;
 
 // `path` must not carry the query string - Coinbase signs the JWT over the path alone.
 inline request signed_request(http_method method, std::string_view base_url, std::string_view domain,
@@ -76,41 +55,45 @@ inline request public_request(http_method method, std::string_view base_url, std
     return request{method, std::format("{}{}{}", base_url, path, query), {}, {}};
 }
 
-// The two transports. Both consume req.headers; req.url stays intact for error reporting.
-inline Http::Response send(request &req) {
-    switch (req.method) {
-        case http_method::post: return Http::post(req.url, req.body, std::move(req.headers));
-        case http_method::put:  return Http::put(req.url, req.body, std::move(req.headers));
-        case http_method::del:  return Http::del(req.url, req.body, std::move(req.headers));
-        case http_method::get:  break;
+// The host (and any path) of base_url, as Coinbase expects it in a JWT uri claim.
+inline std::string extract_domain(std::string_view base_url) {
+    auto pos = base_url.find("://");
+    if (pos == std::string_view::npos) {
+        return std::string(base_url);
     }
-    return Http::get(req.url, std::move(req.headers));
+    return std::string(base_url.substr(pos + 3));
 }
 
-// Runs on the awaiting coroutine executor and suspends - never blocks - while the socket is
-// resolving, connecting, writing or reading.
-inline boost::asio::awaitable<Http::Response> send_async(request &req) {
-    switch (req.method) {
-        case http_method::post: co_return co_await Http::async_post(req.url, req.body, std::move(req.headers));
-        case http_method::put:  co_return co_await Http::async_put(req.url, req.body, std::move(req.headers));
-        case http_method::del:  co_return co_await Http::async_del(req.url, req.body, std::move(req.headers));
-        case http_method::get:  break;
+// What to report for a failed request: why no response arrived, else the error body, else the
+// status reason.
+inline std::string_view error_text(const Http::Response &res) noexcept {
+    if (!res.transport_error.empty()) {
+        return res.transport_error;
     }
-    co_return co_await Http::async_get(req.url, std::move(req.headers));
+    if (!res.result_text.empty()) {
+        return res.result_text;
+    }
+    return res.reason;
 }
+
+// Fetches and caches base_url's products through pool, once per endpoint. See
+// CoinbaseRestClient::initialize_products().
+bool initialize_products(const pool_ptr &pool, std::string_view base_url);
 
 // ---------------------------------------------------------------------------
 // Drivers
 // ---------------------------------------------------------------------------
 //
-// Every driver takes its endpoint BY VALUE, and each run_async() overload is the only coroutine on
-// the path. A C++20 coroutine copies its arguments into the frame the moment it is called, but it
+// Every driver takes the client's session pool first and its endpoint BY VALUE, and each
+// run_async() overload is the only coroutine on the path. A C++20 coroutine copies its arguments into the frame the moment it is called, but it
 // does not run a line of its body until it is first resumed, and an asio::awaitable is lazy - it is
 // resumed by the co_await, or by the io_context after a co_spawn, which can be long after the call
 // that produced it. Anything the body only reads once it starts must therefore be owned by the
 // frame, not borrowed from the caller. Taking the endpoint by value moves the fully built, owned
 // request in at call time, so the clients can build requests eagerly from borrowed string_views,
-// temporaries and default arguments, and hand back an awaitable that outlives all of them.
+// temporaries and default arguments, and hand back an awaitable that outlives all of them. The
+// pool is taken by value for the same reason: the awaitable keeps it alive after the client is
+// gone or has replaced it.
 
 // An endpoint whose successful response is one JSON document parsed into T. A failed request is
 // logged and yields `fallback`, matching how the clients have always reported REST errors.
@@ -178,16 +161,16 @@ bool append_page(std::vector<T> &items, json &j, const Ep &ep, std::string &curs
 }
 
 template <typename T>
-T run(endpoint<T> ep) {
+T run(const pool_ptr &pool, endpoint<T> ep) {
     if (ep.req.url.empty()) {
         return std::move(ep.fallback);
     }
     try {
-        auto res = send(ep.req);
+        auto res = session_pool::send(pool, ep.req);
         if (res.is_ok()) {
             return ep.parse(json::parse(res.result_text));
         }
-        LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, res.result_text);
+        LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, error_text(res));
     }
     catch (const std::exception &e) {
         LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, e.what());
@@ -196,14 +179,14 @@ T run(endpoint<T> ep) {
 }
 
 template <typename T>
-boost::asio::awaitable<T> run_async(endpoint<T> ep) {
+boost::asio::awaitable<T> run_async(pool_ptr pool, endpoint<T> ep) {
     if (!ep.req.url.empty()) {
         try {
-            auto res = co_await send_async(ep.req);
+            auto res = co_await session_pool::co_send(pool, ep.req);
             if (res.is_ok()) {
                 co_return ep.parse(json::parse(res.result_text));
             }
-            LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, res.result_text);
+            LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, error_text(res));
         }
         catch (const std::exception &e) {
             LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, e.what());
@@ -212,13 +195,13 @@ boost::asio::awaitable<T> run_async(endpoint<T> ep) {
     co_return std::move(ep.fallback);
 }
 
-inline bool run(status_endpoint ep) {
+inline bool run(const pool_ptr &pool, status_endpoint ep) {
     try {
-        auto res = send(ep.req);
+        auto res = session_pool::send(pool, ep.req);
         if (res.is_ok()) {
             return true;
         }
-        LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, res.result_text);
+        LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, error_text(res));
     }
     catch (const std::exception &e) {
         LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, e.what());
@@ -226,13 +209,13 @@ inline bool run(status_endpoint ep) {
     return false;
 }
 
-inline boost::asio::awaitable<bool> run_async(status_endpoint ep) {
+inline boost::asio::awaitable<bool> run_async(pool_ptr pool, status_endpoint ep) {
     try {
-        auto res = co_await send_async(ep.req);
+        auto res = co_await session_pool::co_send(pool, ep.req);
         if (res.is_ok()) {
             co_return true;
         }
-        LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, res.result_text);
+        LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, error_text(res));
     }
     catch (const std::exception &e) {
         LOG_ERROR("{} failed. url: {}, error: {}", ep.op, ep.req.url, e.what());
@@ -241,15 +224,15 @@ inline boost::asio::awaitable<bool> run_async(status_endpoint ep) {
 }
 
 template <typename T, typename Params>
-std::vector<T> run(paged_endpoint<T, Params> ep) {
+std::vector<T> run(const pool_ptr &pool, paged_endpoint<T, Params> ep) {
     std::vector<T> items;
     std::string cursor;
     for (;;) {
         auto req = ep.page(cursor);
         try {
-            auto res = send(req);
+            auto res = session_pool::send(pool, req);
             if (!res.is_ok()) {
-                LOG_ERROR("{} failed. url: {}, error: {}", ep.op, req.url, res.result_text);
+                LOG_ERROR("{} failed. url: {}, error: {}", ep.op, req.url, error_text(res));
                 break;
             }
             auto j = json::parse(res.result_text);
@@ -266,15 +249,15 @@ std::vector<T> run(paged_endpoint<T, Params> ep) {
 }
 
 template <typename T, typename Params>
-boost::asio::awaitable<std::vector<T>> run_async(paged_endpoint<T, Params> ep) {
+boost::asio::awaitable<std::vector<T>> run_async(pool_ptr pool, paged_endpoint<T, Params> ep) {
     std::vector<T> items;
     std::string cursor;
     for (;;) {
         auto req = ep.page(cursor);
         try {
-            auto res = co_await send_async(req);
+            auto res = co_await session_pool::co_send(pool, req);
             if (!res.is_ok()) {
-                LOG_ERROR("{} failed. url: {}, error: {}", ep.op, req.url, res.result_text);
+                LOG_ERROR("{} failed. url: {}, error: {}", ep.op, req.url, error_text(res));
                 break;
             }
             auto j = json::parse(res.result_text);
